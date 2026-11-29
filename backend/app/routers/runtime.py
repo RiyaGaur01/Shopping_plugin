@@ -1,0 +1,537 @@
+"""AI-only public routes. Existing session authentication remains authoritative."""
+
+import logging
+import re
+import secrets
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from pydantic import ValidationError
+from shopping_ai.analysis import (
+    AnalysisReply,
+    AnalysisRequest,
+    analyze,
+    selected_fact_reply,
+)
+from shopping_ai.browser import BrowserTarget
+from shopping_ai.models import AIRequest, Identifier
+from shopping_ai.navigation import (
+    BrowserGoalPlan,
+    BrowserPlanRequest,
+    browser_goal_is_unsafe,
+    plan_browser_goal,
+    validate_browser_plan,
+)
+from shopping_ai.voice import AudioClip
+from sqlalchemy.orm import Session
+
+from app.ai.runtime import cloud_fallback_allowed, inference_fallback
+from app.config import get_settings
+from app.db import get_db
+from app.deps import get_current_user
+from app.models.user import User
+from app.repositories.usage_repo import UsageRepository
+from app.schemas.common import ErrorResponse
+from app.schemas.runtime import (
+    Capabilities,
+    ClaimedWork,
+    ClaimWork,
+    Confirmation,
+    PublicReply,
+    PublicWork,
+    Receipt,
+    RuntimeEvent,
+    SpeechRequest,
+    StartConversation,
+)
+from app.schemas.model_diagnostics import ModelHealthReport, ModelHealthRequest
+from app.services.local_voice import (
+    SpeechRead,
+    TranscriptRead,
+    VoiceAudio,
+    VoiceStatus,
+    VoiceText,
+    local_voice,
+)
+from app.services.runtime_service import reject
+
+logger = logging.getLogger(__name__)
+
+async def cloud_fallback_consent(request: Request):
+    marker = cloud_fallback_allowed.set(
+        request.headers.get("X-Shopping-Cloud-Opt-In") == "true"
+    )
+    try:
+        yield
+    finally:
+        cloud_fallback_allowed.reset(marker)
+
+
+router = APIRouter(
+    prefix="/v1/ai",
+    tags=["AI runtime"],
+    dependencies=[Depends(cloud_fallback_consent)],
+    responses={
+        status: {"model": ErrorResponse} for status in (401, 403, 404, 409, 413, 415, 422, 429, 503)
+    },
+)
+
+
+def service(request: Request):
+    return request.app.state.runtime_service
+
+
+def developer_diagnostic_access(
+    x_saarthi_developer_diagnostic: Annotated[str | None, Header()] = None,
+):
+    """Require a separate server-only developer token; this is never an orb API."""
+    config = get_settings()
+    expected = config.AI_DEVELOPER_DIAGNOSTIC_TOKEN
+    if not config.AI_DEVELOPER_DIAGNOSTICS_ENABLED or expected is None:
+        reject("DEVELOPER_DIAGNOSTICS_DISABLED", 404)
+    if not x_saarthi_developer_diagnostic or not secrets.compare_digest(
+        x_saarthi_developer_diagnostic, expected.get_secret_value()
+    ):
+        reject("DEVELOPER_DIAGNOSTICS_FORBIDDEN", 403)
+
+
+def voice_service():
+    config = get_settings()
+    return local_voice(config.AI_LOCAL_VOICE_ENABLED, config.AI_LOCAL_STT_MODEL_PATH,
+                       config.AI_VOICE_OUTPUT_PROVIDER,
+                       config.INWORLD_API_KEY.get_secret_value() if config.INWORLD_API_KEY else "",
+                       config.INWORLD_VOICE_ID, config.INWORLD_VOICE_NAME,
+                       config.INWORLD_TTS_MODEL or config.INWORLD_MODEL_ID,
+                       config.AI_LOCAL_STT_LANGUAGE, config.AI_LOCAL_STT_BEAM_SIZE,
+                       config.AI_LOCAL_STT_INITIAL_PROMPT, config.INWORLD_SPEED)
+
+
+def admit_local_speech(db, owner):
+    from app.repositories.runtime_repo import utcnow
+
+    config = get_settings()
+    count = UsageRepository().increment_and_get_count(db, owner, utcnow().date(), "speech_daily")
+    if count > config.MAX_SPEECH_CALLS_PER_USER_PER_DAY:
+        db.rollback()
+        reject("SPEECH_RATE_LIMITED", 429)
+    db.commit()  # Audio inference never holds an authentication/quota transaction.
+
+
+@router.get("/voice/status", response_model=VoiceStatus)
+def voice_status(current: User = Depends(get_current_user), engine=Depends(voice_service)):
+    try:
+        return engine.status()
+    except Exception as error:
+        # Status must be usable before microphone permission. Keep local paths,
+        # dependency details and any provider data out of the response.
+        logger.warning("Local voice status unavailable type=%s", type(error).__name__)
+        reject("LOCAL_VOICE_STATUS_UNAVAILABLE", 503)
+
+
+@router.post("/voice/transcribe", response_model=TranscriptRead)
+async def voice_transcribe(data: VoiceAudio, current: User = Depends(get_current_user),
+                           db: Session = Depends(get_db), engine=Depends(voice_service)):
+    if not engine.status().transcription_ready:
+        reject("LOCAL_TRANSCRIPTION_UNAVAILABLE", 503)
+    admit_local_speech(db, current.id)
+    try:
+        return await engine.run(engine.transcribe, data)
+    except ValueError:
+        reject("INVALID_LOCAL_AUDIO", 422)
+    except Exception:
+        reject("LOCAL_TRANSCRIPTION_FAILED", 503)
+
+
+@router.post("/voice/synthesize", response_model=SpeechRead)
+async def voice_synthesize(data: VoiceText, current: User = Depends(get_current_user),
+                          db: Session = Depends(get_db), engine=Depends(voice_service)):
+    if not engine.status().playback_ready:
+        reject("INWORLD_VOICE_NOT_CONFIGURED" if engine.status().output_provider == "inworld" else "LOCAL_PLAYBACK_UNAVAILABLE", 503)
+    admit_local_speech(db, current.id)
+    try:
+        return await engine.run(engine.synthesize, data)
+    except RuntimeError as error:
+        if engine.status().output_provider == "inworld":
+            category = str(error)
+            allowed = {
+                "INWORLD_AUTH_UNAVAILABLE", "INWORLD_AUTH_FAILED", "INWORLD_RATE_LIMITED",
+                "INWORLD_INVALID_VOICE_OR_REQUEST", "INWORLD_VOICE_NOT_CONFIGURED",
+                "INWORLD_VOICE_NOT_UNIQUE_OR_UNAVAILABLE", "INWORLD_VOICE_ID_NAME_MISMATCH",
+                "INWORLD_SERVER_ERROR", "INWORLD_CONNECTION_FAILED", "INWORLD_TIMEOUT",
+                "INWORLD_INVALID_RESPONSE", "INWORLD_RESPONSE_TOO_LARGE",
+                "INVALID_INWORLD_SPEECH", "INWORLD_REQUEST_FAILED",
+            }
+            reject(category if category in allowed else "INWORLD_VOICE_FAILED_CHECK_KEY_OR_VOICE",
+                   429 if category == "INWORLD_RATE_LIMITED" else 503)
+        reject("LOCAL_PLAYBACK_FAILED", 503)
+    except Exception:
+        reject("INWORLD_VOICE_FAILED_CHECK_KEY_OR_VOICE" if engine.status().output_provider == "inworld" else "LOCAL_PLAYBACK_FAILED", 503)
+
+
+@router.post("/navigation/plan", response_model=BrowserGoalPlan)
+async def navigation_plan(
+    data: BrowserPlanRequest,
+    current: User = Depends(get_current_user),
+    svc=Depends(service),
+    db: Session = Depends(get_db),
+):
+    """Separate navigation planner; no DOM, execution, mutations or model prose."""
+    from app.repositories.runtime_repo import utcnow
+    result = plan_browser_goal(data)
+    if (
+        result.status != "needs_input"
+        or svc.settings.AI_RUNTIME_PROVIDER == "mock"
+        or browser_goal_is_unsafe(data.message)
+    ):
+        return result
+    count = UsageRepository().increment_and_get_count(db, current.id, utcnow().date(), "ai_daily")
+    if count > svc.settings.MAX_AI_CALLS_PER_USER_PER_DAY:
+        db.rollback()
+        reject("RATE_LIMITED", 429)
+    db.commit()  # Release the quota transaction before waiting for the planner.
+    trace = inference_fallback.set(None)
+    try:
+        provider = svc.runtime.conversation.orchestrator.ai.provider
+        candidate = await provider.plan_navigation(data)
+        return validate_browser_plan(data, candidate, processing="model").model_copy(
+            update={"inference_fallback": inference_fallback.get()}
+        )
+    except Exception:
+        return result.model_copy(update={"inference_fallback": inference_fallback.get() or "deterministic"})
+    finally:
+        inference_fallback.reset(trace)
+
+
+@router.post("/analysis", response_model=AnalysisReply)
+async def shopping_analysis(
+    data: AnalysisRequest,
+    current: User = Depends(get_current_user),
+    svc=Depends(service),
+    db: Session = Depends(get_db),
+):
+    """Extract first; optional model may select fact IDs, never prose or actions."""
+    from urllib.parse import urlsplit
+
+    from app.repositories.runtime_repo import utcnow
+
+    for item in data.products:
+        url = urlsplit(item.source_url)
+        svc.origin(f"{url.scheme}://{url.netloc}", required=True)
+    result = analyze(data, now=utcnow(), max_age_seconds=svc.settings.AI_MAX_SNAPSHOT_AGE_SECONDS)
+    if result.status != "no_evidence" or svc.settings.AI_RUNTIME_PROVIDER == "mock":
+        return result
+    if re.search(
+        r"\b(reviews?|complaints?|heating|issues?|problems?|shikayat|compare|comparison|"
+        r"recommend|suggest|best|budget|under|below|kaunsa)\b", data.question, re.I
+    ):
+        return result
+    selected = next(
+        (item for item in data.products if item.product.product_id == data.selected_product_id),
+        None,
+    )
+    if selected is None and len(data.products) == 1:
+        selected = data.products[0]
+    if (
+        selected is None
+        or not 0
+        <= (utcnow() - selected.product.observed_at).total_seconds()
+        <= svc.settings.AI_MAX_SNAPSHOT_AGE_SECONDS
+    ):
+        return result
+    count = UsageRepository().increment_and_get_count(db, current.id, utcnow().date(), "ai_daily")
+    if count > svc.settings.MAX_AI_CALLS_PER_USER_PER_DAY:
+        db.rollback()
+        return result.model_copy(
+            update={
+                "follow_up": "AI limit reached; exact captured-spec questions remain available."
+            }
+        )
+    # Provider waits hold no database connection and write no page content/history.
+    db.commit()
+    trace = inference_fallback.set(None)
+    try:
+        response = await svc.runtime.conversation.orchestrator.ai.decide(
+            AIRequest(
+                request_id=uuid.uuid4().hex,
+                message=data.question,
+                language=data.language,
+                product=selected.product,
+                available_tools=[],
+            )
+        )
+        enriched = selected_fact_reply(
+            data, response, now=utcnow(), max_age_seconds=svc.settings.AI_MAX_SNAPSHOT_AGE_SECONDS
+        )
+        return (enriched or result).model_copy(
+            update={"inference_fallback": inference_fallback.get()}
+        )
+    except Exception:
+        return result.model_copy(update={"inference_fallback": inference_fallback.get()})
+    finally:
+        inference_fallback.reset(trace)
+
+
+@router.get("/capabilities", response_model=Capabilities)
+def capabilities(current: User = Depends(get_current_user)) -> dict:
+    """Advertise configuration, not live upstream health or internal grants."""
+    config = get_settings()
+    return {
+        "provider": config.AI_RUNTIME_PROVIDER,
+        "analysis_only": config.AI_ANALYSIS_ONLY,
+        "local_fallback": config.AI_LOCAL_FALLBACK
+        if config.AI_RUNTIME_PROVIDER == "local"
+        else None,
+        "authentication": config.AUTH_MODE,
+        "mutations_enabled": config.AI_MUTATIONS_ENABLED and not config.AI_ANALYSIS_ONLY,
+        "browser_origins": list(config.AI_BROWSER_ORIGINS),
+        "speech_to_text_configured": bool(config.AI_STT_ENDPOINT and config.AI_STT_MODEL),
+        "text_to_speech_configured": bool(config.AI_TTS_ENDPOINT and config.AI_TTS_MODEL),
+        "limits": {
+            "json_bytes": 262_144,
+            "audio_bytes": 5_000_000,
+            "events_per_user_per_day": config.MAX_AI_CALLS_PER_USER_PER_DAY,
+            "speech_per_user_per_day": config.MAX_SPEECH_CALLS_PER_USER_PER_DAY,
+        },
+    }
+
+
+@router.post("/developer/model-health", response_model=ModelHealthReport)
+async def developer_model_health(
+    data: ModelHealthRequest,
+    current: User = Depends(get_current_user),
+    _: None = Depends(developer_diagnostic_access),
+):
+    """Protected diagnostic; defaults to no network request or provider billing."""
+    from app.ai.model_diagnostics import model_health
+
+    return await model_health(
+        get_settings(), run_live=data.run_live, run_benchmark=data.run_benchmark
+    )
+
+
+async def process(svc, db, owner, conversation_id, data, response, **kwargs):
+    try:
+        result, replay = await svc.process(db, owner, conversation_id, data, **kwargs)
+    except ValidationError:
+        db.rollback()
+        reject("INVALID_RUNTIME_INPUT", 422)
+    if replay:
+        response.headers["Idempotent-Replay"] = "true"
+    return result
+
+
+@router.post("/sessions/{session_id}/conversation", response_model=PublicReply)
+async def start(
+    session_id: uuid.UUID,
+    data: StartConversation,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    return await svc.start(db, current.id, session_id, data)
+
+
+@router.get("/conversations/latest", response_model=PublicReply | None)
+def restore_latest(
+    response: Response,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    """Read only: restore this identity's saved reply; never resume browser work."""
+    response.headers["Cache-Control"] = "no-store"
+    row = svc.repo.latest_conversation(db, current.id)
+    return svc.summary(db, current.id, row.conversation_id) if row else None
+
+
+@router.get("/conversations/{conversation_id}", response_model=PublicReply)
+def summary(
+    conversation_id: Identifier,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    return svc.summary(db, current.id, conversation_id)
+
+
+@router.post("/conversations/{conversation_id}/events", response_model=PublicReply)
+async def event(
+    conversation_id: Identifier,
+    data: RuntimeEvent,
+    response: Response,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    return await process(svc, db, current.id, conversation_id, data, response)
+
+
+@router.post("/conversations/{conversation_id}/confirmations", response_model=PublicReply)
+async def confirm(
+    conversation_id: Identifier,
+    data: Confirmation,
+    response: Response,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    return await process(svc, db, current.id, conversation_id, data, response, confirmation=True)
+
+
+@router.get("/conversations/{conversation_id}/work", response_model=list[PublicWork])
+def work(
+    conversation_id: Identifier,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    return svc.work(db, current.id, conversation_id)
+
+
+@router.post(
+    "/conversations/{conversation_id}/work/{dispatch_id}/claim", response_model=ClaimedWork
+)
+def claim(
+    conversation_id: Identifier,
+    dispatch_id: Identifier,
+    data: ClaimWork,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    return svc.claim(db, current.id, conversation_id, dispatch_id, data)
+
+
+@router.post(
+    "/conversations/{conversation_id}/work/{dispatch_id}/receipts", response_model=PublicReply
+)
+async def receipt(
+    conversation_id: Identifier,
+    dispatch_id: Identifier,
+    data: Receipt,
+    response: Response,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    return await process(
+        svc, db, current.id, conversation_id, data, response, receipt_id=dispatch_id
+    )
+
+
+@router.post(
+    "/conversations/{conversation_id}/audio",
+    response_model=PublicReply,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                media: {"schema": {"type": "string", "format": "binary"}}
+                for media in ("audio/wav", "audio/webm", "audio/ogg", "audio/mpeg")
+            },
+        }
+    },
+)
+async def audio(
+    conversation_id: Identifier,
+    request: Request,
+    response: Response,
+    event_id: Annotated[
+        str, Header(alias="X-Event-ID", min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_.:-]+$")
+    ],
+    expected_version: Annotated[int, Header(alias="X-Expected-Version", ge=0)],
+    tab_id: Annotated[int | None, Query(ge=0)] = None,
+    document_id: Annotated[str | None, Query(max_length=100)] = None,
+    origin: Annotated[str | None, Query(max_length=200)] = None,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    formats = {"audio/wav": "wav", "audio/webm": "webm", "audio/ogg": "ogg", "audio/mpeg": "mp3"}
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+    if content_type not in formats:
+        reject("UNSUPPORTED_AUDIO_TYPE", 415)
+    try:
+        if (tab_id is None) != (document_id is None):
+            reject("AUDIO_TARGET_REQUIRED", 422)
+        target = (
+            BrowserTarget(tab_id=tab_id, document_id=document_id, active=True, window_focused=True)
+            if tab_id is not None
+            else None
+        )
+        data = RuntimeEvent(
+            event_id=event_id,
+            expected_version=expected_version,
+            kind="text",
+            target=target,
+            origin=origin,
+        )
+        clip = AudioClip(format=formats[content_type], data=await request.body())
+        raw = clip.data
+        valid = (
+            (
+                clip.format == "wav"
+                and len(raw) >= 12
+                and raw[:4] == b"RIFF"
+                and raw[8:12] == b"WAVE"
+            )
+            or (clip.format == "webm" and raw.startswith(b"\x1aE\xdf\xa3"))
+            or (clip.format == "ogg" and raw.startswith(b"OggS"))
+            or (
+                clip.format == "mp3"
+                and (
+                    raw.startswith(b"ID3")
+                    or len(raw) >= 2
+                    and raw[0] == 255
+                    and raw[1] & 224 == 224
+                )
+            )
+        )
+        if not valid:
+            reject("INVALID_AUDIO_CONTAINER", 422)
+    except ValidationError:
+        reject("INVALID_AUDIO_INPUT", 422)
+    return await process(svc, db, current.id, conversation_id, data, response, audio=clip)
+
+
+@router.post(
+    "/conversations/{conversation_id}/speech",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {
+                media: {"schema": {"type": "string", "format": "binary"}}
+                for media in ("audio/wav", "audio/mpeg", "audio/ogg", "audio/webm")
+            }
+        }
+    },
+)
+async def speech(
+    conversation_id: Identifier,
+    data: SpeechRequest,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    clip = await svc.speech(db, current.id, conversation_id, data.expected_version)
+    types = {"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg", "webm": "audio/webm"}
+    return Response(
+        clip.data,
+        media_type=types[clip.format],
+        headers={
+            "Cache-Control": "no-store",
+            "X-Conversation-Version": str(data.expected_version),
+        },
+    )
+
+
+@router.delete("/conversations/{conversation_id}", status_code=204)
+def delete_conversation(
+    conversation_id: Identifier,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    svc=Depends(service),
+):
+    svc.delete(db, current.id, conversation_id)
+    return Response(status_code=204)

@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "audit_date": "2026-11-18",
+  "measurement_state": "NOT_MEASURED",
+  "reason": "No candidate dependency or wake model was installed, and no explicit opt-in was provided for local microphone capture.",
+  "machine_observed_without_microphone": {
+    "os": "Microsoft Windows 11 Home Single Language",
+    "os_version": "10.0.26200",
+    "architecture": "64-bit",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1235U",
+    "logical_processors": 12,
+    "ram_bytes": 8245334016,
+    "gpu": "Intel(R) Iris(R) Xe Graphics",
+    "installed_chrome_version": "137.0.7151.103",
+    "node_version": "v25.0.0",
+    "npm_version": "11.6.2"
+  },
+  "measurement_protocol": {
+    "same_machine_required": true,
+    "same_browser_build_required": true,
+    "same_capture_constraints_required": "16 kHz mono target, echo cancellation/noise suppression/auto gain noted for each run",
+    "minimum_duration_seconds": 300,
+    "sample_interval_seconds": 1,
+    "network_method": "Chrome DevTools Network export plus an offline repeat; process CPU counters cannot prove audio locality",
+    "battery_method": "OS battery telemetry or external power meter only; do not derive battery impact from CPU percentage"
+  },
+  "candidates": [
+    "picovoice-porcupine-web",
+    "sherpa-onnx-wasm-kws",
+    "openwakeword-python",
+    "mycroft-precise",
+    "vosk-browser-grammar-gate",
+    "sensory-trulyhandsfree"
+  ],
+  "candidate_results": [
+    {"candidate_id":"picovoice-porcupine-web","baseline_cpu":"NOT_MEASURED","monitoring_cpu":"NOT_MEASURED","peak_cpu":"NOT_MEASURED","baseline_memory":"NOT_MEASURED","model_memory":"NOT_MEASURED","startup_latency":"NOT_MEASURED","wake_latency":"NOT_MEASURED","bundle_bytes":"NOT_MEASURED","model_bytes":"NOT_MEASURED","network_bytes":"NOT_MEASURED","audio_leaves_device":"NOT_MEASURED","cleanup":"NOT_MEASURED","sustained_session":"NOT_MEASURED","quality":"NOT_MEASURED","battery":"BATTERY NOT MEASURED","sample_count":0},
+    {"candidate_id":"sherpa-onnx-wasm-kws","baseline_cpu":"NOT_MEASURED","monitoring_cpu":"NOT_MEASURED","peak_cpu":"NOT_MEASURED","baseline_memory":"NOT_MEASURED","model_memory":"NOT_MEASURED","startup_latency":"NOT_MEASURED","wake_latency":"NOT_MEASURED","bundle_bytes":"NOT_MEASURED","model_bytes":"NOT_MEASURED","network_bytes":"NOT_MEASURED","audio_leaves_device":"NOT_MEASURED","cleanup":"NOT_MEASURED","sustained_session":"NOT_MEASURED","quality":"NOT_MEASURED","battery":"BATTERY NOT MEASURED","sample_count":0},
+    {"candidate_id":"openwakeword-python","status":"NOT_MEASURED: excluded from MV3 browser benchmark","sample_count":0},
+    {"candidate_id":"mycroft-precise","status":"NOT_MEASURED: excluded from MV3 browser benchmark","sample_count":0},
+    {"candidate_id":"vosk-browser-grammar-gate","status":"NOT_MEASURED: not selected for KWS benchmark","sample_count":0},
+    {"candidate_id":"sensory-trulyhandsfree","status":"NOT_MEASURED: browser SDK and commercial license not supplied","sample_count":0}
+  ]
+}

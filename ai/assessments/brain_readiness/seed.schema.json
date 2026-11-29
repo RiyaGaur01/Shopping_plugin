@@ -1,0 +1,184 @@
+{
+  "$defs": {
+    "Target": {
+      "additionalProperties": false,
+      "properties": {
+        "response": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Response"
+        },
+        "tool_call": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tool Call"
+        }
+      },
+      "title": "Target",
+      "type": "object"
+    },
+    "Tool": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "parameters": {
+          "additionalProperties": true,
+          "title": "Parameters",
+          "type": "object"
+        },
+        "authorization": {
+          "enum": [
+            "read_grant",
+            "draft_grant",
+            "browser_grant"
+          ],
+          "title": "Authorization",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "parameters",
+        "authorization"
+      ],
+      "title": "Tool",
+      "type": "object"
+    },
+    "Turn": {
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "enum": [
+            "system",
+            "developer",
+            "user",
+            "assistant"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "content": {
+          "maxLength": 6000,
+          "minLength": 1,
+          "title": "Content",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "content"
+      ],
+      "title": "Turn",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "title": "Id",
+      "type": "string"
+    },
+    "family": {
+      "title": "Family",
+      "type": "string"
+    },
+    "split": {
+      "enum": [
+        "train",
+        "validation",
+        "holdout"
+      ],
+      "title": "Split",
+      "type": "string"
+    },
+    "provenance": {
+      "const": "synthetic",
+      "default": "synthetic",
+      "title": "Provenance",
+      "type": "string"
+    },
+    "review": {
+      "const": "agent_reviewed_human_review_pending",
+      "default": "agent_reviewed_human_review_pending",
+      "title": "Review",
+      "type": "string"
+    },
+    "instructions": {
+      "items": {
+        "$ref": "#/$defs/Turn"
+      },
+      "title": "Instructions",
+      "type": "array"
+    },
+    "history": {
+      "items": {
+        "$ref": "#/$defs/Turn"
+      },
+      "title": "History",
+      "type": "array"
+    },
+    "available_tools": {
+      "items": {
+        "$ref": "#/$defs/Tool"
+      },
+      "title": "Available Tools",
+      "type": "array"
+    },
+    "user_message": {
+      "title": "User Message",
+      "type": "string"
+    },
+    "tool_observations": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Tool Observations",
+      "type": "array"
+    },
+    "expected": {
+      "$ref": "#/$defs/Target"
+    },
+    "criteria": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Criteria",
+      "type": "array"
+    }
+  },
+  "required": [
+    "id",
+    "family",
+    "split",
+    "instructions",
+    "user_message",
+    "expected",
+    "criteria"
+  ],
+  "title": "Example",
+  "type": "object"
+}

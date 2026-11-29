@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Saarthi Porcupine feasibility prototype — DO NOT DISTRIBUTE",
+  "version": "0.0.1",
+  "minimum_chrome_version": "116",
+  "action": { "default_popup": "prototype.html" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'"
+  }
+}

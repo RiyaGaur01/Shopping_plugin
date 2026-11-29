@@ -1,0 +1,59 @@
+{
+  "module": "T06",
+  "data_origin": "Synthetic public test text; no user email or page content",
+  "live_run_authorized": false,
+  "configuration": { "model": "inworld-tts-2-flash", "voice": "Manoj", "speed": 0.88 },
+  "measurement_protocol": [
+    "Obtain explicit authorization before live synthesis. Keep the existing model, voice and speed.",
+    "Use the existing speechSegments function and authenticated synthesis/playback path, once per case, with no retries.",
+    "For every segment record synthesis latency from request start until the complete audio response arrives; this excludes playback duration.",
+    "Record audio duration separately as WAV frame count divided by sample rate. Sum segment durations for a case; do not treat that sum as wall-clock latency.",
+    "Record time until first audible speech and total playback completion separately. One-clip prefetch can overlap synthesis and playback.",
+    "A human should listen through Chrome for all words, final words, numbers, segment gaps, repetitions and intelligibility. Record quality only after listening.",
+    "Stop the run on provider failure. Do not automatically retry, change voice, change speed or switch providers. Do not persist private response audio or credentials."
+  ],
+  "prior_greeting_baseline": {
+    "source": "Previously completed authenticated live request, not a Round 2 measurement",
+    "synthesis_endpoint_latency_ms": 1659.9,
+    "audio_duration_seconds": 3.444,
+    "chrome_listening_result": "User subsequently confirmed natural clear greeting, listening resumed and End Session worked"
+  },
+  "cases": [
+    {
+      "id": "names",
+      "text": "Hello Yash Mishra, Priyanka Iyer, and Ayesha Khan. Saarthi can pronounce Bengaluru and Thiruvananthapuram.",
+      "listen_for": ["Names remain distinct and intelligible", "No omitted names or final place name"],
+      "synthesis_latency_ms_by_segment": null,
+      "audio_duration_seconds_by_segment": null,
+      "first_audible_ms": null,
+      "human_result": "NOT_TESTED"
+    },
+    {
+      "id": "rupee_amounts",
+      "text": "The budget is ₹3,000, not ₹30,000. This example costs ₹31,999, which is ₹11,999 above a budget of ₹20,000.",
+      "listen_for": ["Three thousand is distinct from thirty thousand", "All four amounts and the difference are spoken accurately", "Currency is understandable"],
+      "synthesis_latency_ms_by_segment": null,
+      "audio_duration_seconds_by_segment": null,
+      "first_audible_ms": null,
+      "human_result": "NOT_TESTED"
+    },
+    {
+      "id": "dates_times",
+      "text": "The review is on 26 November 2026 at 1:30 PM sharp. Please arrive by 1:15 PM. The next appointment is at 9:05 AM.",
+      "listen_for": ["Date and year are accurate", "AM and PM remain distinct", "One thirty, one fifteen and nine oh five are intelligible"],
+      "synthesis_latency_ms_by_segment": null,
+      "audio_duration_seconds_by_segment": null,
+      "first_audible_ms": null,
+      "human_result": "NOT_TESTED"
+    },
+    {
+      "id": "long_response",
+      "text": "This is a longer English listening test for Saarthi. Listen for a comfortable pace and clear sentence endings. Short pauses should separate the sentences without repeating words or cutting them off. The names and numbers should remain understandable as the next part begins. This passage uses synthetic information and performs no browser or email actions. Please keep listening through the final sentence. The final words are: the listening test is complete.",
+      "listen_for": ["Natural joins between independently generated segments", "No duplicates, missing words or abrupt audio cutoff", "Final phrase is fully audible"],
+      "synthesis_latency_ms_by_segment": null,
+      "audio_duration_seconds_by_segment": null,
+      "first_audible_ms": null,
+      "human_result": "NOT_TESTED"
+    }
+  ]
+}
